@@ -1,0 +1,12 @@
+{
+  "name": "memag",
+  "version": "0.2.0",
+  "description": "Switch between Claude Code, Codex and OpenCode without explaining your project again.",
+  "license": "MIT",
+  "author": "Malyaj Nailwal",
+  "repository": "github:MalyajNailwal/memag",
+  "main": "./opencode/memag.mjs",
+  "files": ["hooks", "opencode", "skills"],
+  "engines": { "node": ">=18" },
+  "scripts": { "test": "node --test" }
+}
