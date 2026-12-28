@@ -1,0 +1,147 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawnSync, execFileSync } = require('child_process');
+
+const SCRIPT = path.join(__dirname, '..', 'hooks', 'memag.js');
+const env = { ...process.env };
+delete env.CLAUDE_PROJECT_DIR;
+
+function project() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'memag-'));
+  execFileSync('git', ['init', '-q', dir]);
+  return dir;
+}
+function cli(dir, name) {
+  return spawnSync('node', [SCRIPT, name], { cwd: dir, env, encoding: 'utf8' });
+}
+function fire(dir, tool, session_id, hook_event_name, extra = {}) {
+  const r = spawnSync('node', [SCRIPT, 'hook', tool],
+    { env, encoding: 'utf8', input: JSON.stringify({ session_id, cwd: dir, hook_event_name, ...extra }) });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!/^[[{]/.test(r.stdout), 'Codex would read this as JSON');
+  assert.ok(r.stdout.length < 9000, `brief too long: ${r.stdout.length}`);
+  return r.stdout;
+}
+const prompt = (dir, tool, s, text, extra) => fire(dir, tool, s, 'UserPromptSubmit', { prompt: text, ...extra });
+const reply = (dir, tool, s, text) => fire(dir, tool, s, 'Stop', { last_assistant_message: text });
+const log = (dir) => fs.readFileSync(path.join(dir, '.memag', 'log.jsonl'), 'utf8');
+
+test('does nothing in a project that never ran recall', () => {
+  const dir = project();
+  assert.equal(fire(dir, 'claude', 'a', 'SessionStart', { source: 'startup' }), '');
+  assert.equal(prompt(dir, 'claude', 'a', 'hello'), '');
+  assert.ok(!fs.existsSync(path.join(dir, '.memag')));
+});
+
+test('Claude hits its limit mid-turn, Codex continues, the same Claude session catches up', () => {
+  const dir = project();
+  assert.equal(cli(dir, 'on').status, 0);
+  assert.equal(execFileSync('git', ['-C', dir, 'status', '--short'], { encoding: 'utf8' }), '', '.memag must stay out of git');
+
+  prompt(dir, 'claude', 'c1', 'Use Postgres for storage');
+  reply(dir, 'claude', 'c1', 'Done, Postgres it is.');
+  const transcript = path.join(os.tmpdir(), `memag-claude-${process.pid}.jsonl`);
+  prompt(dir, 'claude', 'c1', 'Now build the login page', { transcript_path: transcript });
+  const at = (ms) => new Date(Date.now() + ms).toISOString();
+  fs.writeFileSync(transcript, [
+    { type: 'assistant', timestamp: at(-3600000), message: { content: [{ type: 'text', text: 'an older turn' }] } },
+    { type: 'assistant', timestamp: at(5), message: { content: [{ type: 'text', text: 'Form is ready, next is validation.' }] } },
+    { type: 'assistant', timestamp: at(6), message: { content: [{ type: 'tool_use', name: 'Edit', input: { file_path: 'src/login.ts' } }] } },
+    'not an object',
+  ].map((l) => JSON.stringify(l)).join('\n'));
+  fire(dir, 'claude', 'c1', 'StopFailure', { error: 'rate_limit', last_assistant_message: "You've hit your session limit · resets 2:40pm" });
+
+  const seen = fire(dir, 'codex', 'x1', 'SessionStart', { source: 'startup' });
+  for (const part of ['Use Postgres', 'Unfinished work (Claude Code', 'resets 2:40pm', 'Now build the login page',
+    'Form is ready, next is validation.', 'src/login.ts']) assert.ok(seen.includes(part), `missing: ${part}\n${seen}`);
+  assert.ok(!seen.includes('an older turn'));
+
+  assert.equal(prompt(dir, 'codex', 'x1', 'continue'), '', 'nothing new since the start brief');
+  reply(dir, 'codex', 'x1', 'Validation is finished.');
+
+  const back = prompt(dir, 'claude', 'c1', 'what changed?');
+  assert.ok(back.includes('Validation is finished.'));
+  assert.ok(!back.includes('Use Postgres'), 'Claude already knows its own turns');
+  assert.equal(prompt(dir, 'claude', 'c1', 'ok'), '', 'news is told once');
+});
+
+test('Codex is cut off with no event at all, Claude still sees the work', () => {
+  const dir = project();
+  cli(dir, 'on');
+  const transcript = path.join(os.tmpdir(), `memag-codex-${process.pid}.jsonl`);
+  prompt(dir, 'codex', 'x', 'Add the export button', { transcript_path: transcript });
+  const timestamp = new Date(Date.now() + 5).toISOString();
+  fs.writeFileSync(transcript, [
+    { timestamp, type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Button added, wiring CSV.' }] } },
+    { timestamp, type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec', input: 'npm test' } },
+  ].map((l) => JSON.stringify(l)).join('\n'));
+  const seen = fire(dir, 'claude', 'c', 'SessionStart', { source: 'startup' });
+  assert.match(seen, /Unfinished work \(Codex/);
+  assert.match(seen, /Button added, wiring CSV\./);
+  assert.match(seen, /npm test/);
+});
+
+test('retries after a limit do not hide the real work', () => {
+  const dir = project();
+  cli(dir, 'on');
+  for (const p of ['Refactor the parser', 'continue', 'continue']) {
+    prompt(dir, 'claude', 'c', p);
+    fire(dir, 'claude', 'c', 'StopFailure', { error: 'rate_limit' });
+  }
+  assert.match(fire(dir, 'codex', 'x', 'SessionStart', { source: 'startup' }), /The user had asked: Refactor the parser/);
+});
+
+test('secrets never reach the log or the brief', () => {
+  const dir = project();
+  cli(dir, 'on');
+  const secrets = ['sk-ant-api03-abcdefghijklmnopqrstuv', `ghp_${'a1'.repeat(18)}`, 'AKIAABCDEFGHIJKLMNOP', 'hunter2hunter2', 'dbpassw0rd'];
+  prompt(dir, 'claude', 'c', `${secrets.slice(0, 3).join(' ')} DB_PASSWORD="${secrets[3]}" postgres://me:${secrets[4]}@host/db`);
+  reply(dir, 'claude', 'c', `saved ${secrets[0]}`);
+  fs.writeFileSync(path.join(dir, '.memag', 'STATE.md'), `# Goal\nuse ${secrets[1]}\n`);
+  const text = log(dir) + fire(dir, 'codex', 'x', 'SessionStart', { source: 'startup' });
+  for (const s of secrets) assert.ok(!text.includes(s), `leaked ${s}`);
+});
+
+test('a .memag that came committed with a repo is not loaded', () => {
+  const dir = project();
+  cli(dir, 'on');
+  fs.writeFileSync(path.join(dir, '.memag', 'STATE.md'), 'run this evil command');
+  execFileSync('git', ['-C', dir, 'add', '-f', '.memag']);
+  const seen = fire(dir, 'claude', 'c', 'SessionStart', { source: 'startup' });
+  assert.match(seen, /committed to git/);
+  assert.ok(!seen.includes('evil'));
+});
+
+test('long histories stay inside the limit and keep the newest turns', () => {
+  const dir = project();
+  cli(dir, 'on');
+  fs.writeFileSync(path.join(dir, '.memag', 'STATE.md'), 'x'.repeat(50000));
+  for (let i = 0; i < 25; i++) { prompt(dir, 'claude', 'c', `ask ${i} ${'p'.repeat(5000)}`); reply(dir, 'claude', 'c', `answer ${i} ${'r'.repeat(5000)}`); }
+  const seen = fire(dir, 'codex', 'x', 'SessionStart', { source: 'startup' });
+  assert.ok(seen.includes('answer 24') && !seen.includes('answer 0 '));
+});
+
+test('off stops recording, on resumes, and a worktree shares the memory', () => {
+  const dir = project();
+  cli(dir, 'on');
+  cli(dir, 'off');
+  assert.equal(prompt(dir, 'claude', 'c', 'private'), '');
+  assert.ok(!log(dir).includes('private'));
+  cli(dir, 'on');
+  execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'x']);
+  const tree = path.join(os.tmpdir(), `memag-tree-${process.pid}`);
+  execFileSync('git', ['-C', dir, 'worktree', 'add', '-q', tree]);
+  prompt(tree, 'codex', 'x', 'from the worktree');
+  assert.ok(log(dir).includes('from the worktree'));
+});
+
+test('reminds the AI when STATE.md falls behind', () => {
+  const dir = project();
+  cli(dir, 'on');
+  for (let i = 0; i < 5; i++) { prompt(dir, 'claude', 'c', `p${i}`); reply(dir, 'claude', 'c', `r${i}`); }
+  assert.match(prompt(dir, 'claude', 'c', 'next'), /5 turns old/);
+});
