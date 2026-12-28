@@ -1,0 +1,13 @@
+{
+  "name": "memag",
+  "description": "Switch between Claude Code and Codex without explaining your project again.",
+  "owner": { "name": "Malyaj Nailwal", "url": "https://github.com/MalyajNailwal" },
+  "plugins": [
+    {
+      "name": "memag",
+      "description": "One project memory shared by Claude Code and Codex, saved every turn.",
+      "source": "./",
+      "category": "productivity"
+    }
+  ]
+}

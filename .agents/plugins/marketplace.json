@@ -1,0 +1,12 @@
+{
+  "name": "memag",
+  "interface": { "displayName": "memag" },
+  "plugins": [
+    {
+      "name": "memag",
+      "source": { "source": "local", "path": "./" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Productivity"
+    }
+  ]
+}
