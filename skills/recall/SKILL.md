@@ -1,6 +1,6 @@
 ---
 name: recall
-description: Turn on, or read, the project memory that Claude Code and Codex share. Use when the user types recall, asks to continue work that another AI tool started, asks where the work was left, or wants to turn the shared memory off or see its status.
+description: Turn on, or read, the project memory that Claude Code, Codex and OpenCode share. Use when the user types recall, asks to continue work that another AI tool started, asks where the work was left, or wants to turn the shared memory off or see its status.
 ---
 
 # recall
@@ -11,7 +11,7 @@ The script is `hooks/memag.js` in this plugin, two folders above this skill's fo
 node "<this skill's folder>/../../hooks/memag.js" on
 ```
 
-Use `on` unless the user asked for something else: `status`, `show` (print the memory) or `off`. For those, run the command, report the result in a line or two, and stop.
+Use `on` unless the user asked for something else: `status`, `show` (print the memory), `off`, or `agents` (add a short section to this project's AGENTS.md, so AI tools without the memag plugin use the memory too). For those, run the command, report the result in a line or two, and stop.
 
 After `on`:
 

@@ -85,6 +85,81 @@ test('Codex is cut off with no event at all, Claude still sees the work', () => 
   assert.match(seen, /npm test/);
 });
 
+test('Claude exits before its limit hook is recorded: the reason comes from the transcript', () => {
+  const dir = project();
+  cli(dir, 'on');
+  const transcript = path.join(os.tmpdir(), `memag-limit-${process.pid}.jsonl`);
+  prompt(dir, 'claude', 'c', 'Build the invoice page', { transcript_path: transcript });
+  fs.writeFileSync(transcript, JSON.stringify({ type: 'assistant', isApiErrorMessage: true, error: 'rate_limit',
+    timestamp: new Date(Date.now() + 5).toISOString(), message: { content: [{ type: 'text', text: "You've hit your weekly limit · resets Dec 8" }] } }));
+  assert.match(fire(dir, 'codex', 'x', 'SessionStart', { source: 'startup' }), /stopped: You've hit your weekly limit/);
+});
+
+test('an edit to STATE.md by a tool without hooks is told once', () => {
+  const dir = project();
+  cli(dir, 'on');
+  prompt(dir, 'claude', 'c', 'hi');
+  reply(dir, 'claude', 'c', 'hello');
+  const state = path.join(dir, '.memag', 'STATE.md');
+  fs.writeFileSync(state, '# Goal\nShip from Cursor\n');
+  const later = new Date(Date.now() + 50);
+  fs.utimesSync(state, later, later);
+  while (Date.now() <= later.getTime() + 5);
+  assert.match(prompt(dir, 'claude', 'c', 'next'), /edited outside[\s\S]*Ship from Cursor/);
+  reply(dir, 'claude', 'c', 'ok');
+  assert.equal(prompt(dir, 'claude', 'c', 'again'), '');
+});
+
+test('agents adds one section to AGENTS.md and keeps what was there', () => {
+  const dir = project();
+  const file = path.join(dir, 'AGENTS.md');
+  fs.writeFileSync(file, '# Rules\nUse tabs.\n');
+  cli(dir, 'agents');
+  const once = fs.readFileSync(file, 'utf8');
+  assert.ok(once.startsWith('# Rules\nUse tabs.\n') && once.includes('.memag/STATE.md'));
+  cli(dir, 'agents');
+  assert.equal(fs.readFileSync(file, 'utf8'), once);
+});
+
+test('OpenCode events are recorded, and a retry on a limit counts as cut off', async () => {
+  const dir = project();
+  cli(dir, 'on');
+  prompt(dir, 'claude', 'c', 'Use SQLite');
+  reply(dir, 'claude', 'c', 'Noted.');
+  const { Memag } = await import('../opencode/memag.mjs');
+  const client = { session: { get: async ({ path: p }) => ({ data: p.id === 'sub' ? { parentID: 'o' } : {} }) } };
+  const plugin = await Memag({ client, directory: dir });
+  const ask = async (id, text) => {
+    const parts = [{ id: 'prt_1', type: 'text', text }];
+    await plugin['chat.message']({ sessionID: id }, { message: { id: 'msg_1' }, parts });
+    return parts;
+  };
+  const emit = (type, properties) => plugin.event({ event: { type, properties } });
+  const said = (text) => emit('message.part.updated', { part: { sessionID: 'o', type: 'text', text, time: { end: 1 } } });
+
+  const parts = await ask('o', 'continue');
+  assert.ok(parts[1].synthetic && parts[1].text.includes('Use SQLite'));
+  await said('Table created.');
+  await emit('session.idle', { sessionID: 'o' });
+  assert.ok(prompt(dir, 'claude', 'c', 'back').includes('Table created.'));
+  reply(dir, 'claude', 'c', 'ok');
+
+  await ask('sub', 'subagent prompt');
+  assert.ok(!log(dir).includes('subagent prompt'));
+
+  await ask('o', 'Add the index');
+  await said('Adding the index now.');
+  await emit('message.part.updated', { part: { sessionID: 'o', type: 'tool', tool: 'edit', state: { status: 'completed', input: { filePath: 'db.sql' } } } });
+  await emit('session.status', { sessionID: 'o', status: { type: 'retry', message: 'Usage limit reached' } });
+  const seen = fire(dir, 'codex', 'x', 'SessionStart', { source: 'startup' });
+  for (const part of ['Unfinished work (OpenCode', 'Usage limit reached', 'Add the index', 'Adding the index now.', 'db.sql']) assert.ok(seen.includes(part), `missing: ${part}\n${seen}`);
+});
+
+test('every manifest has the same version', () => {
+  const v = (f) => JSON.parse(fs.readFileSync(path.join(__dirname, '..', f), 'utf8')).version;
+  assert.deepEqual([v('.claude-plugin/plugin.json'), v('.codex-plugin/plugin.json')], [v('package.json'), v('package.json')]);
+});
+
 test('retries after a limit do not hide the real work', () => {
   const dir = project();
   cli(dir, 'on');
@@ -98,8 +173,8 @@ test('retries after a limit do not hide the real work', () => {
 test('secrets never reach the log or the brief', () => {
   const dir = project();
   cli(dir, 'on');
-  const secrets = ['sk-ant-api03-abcdefghijklmnopqrstuv', `ghp_${'a1'.repeat(18)}`, 'AKIAABCDEFGHIJKLMNOP', 'hunter2hunter2', 'dbpassw0rd'];
-  prompt(dir, 'claude', 'c', `${secrets.slice(0, 3).join(' ')} DB_PASSWORD="${secrets[3]}" postgres://me:${secrets[4]}@host/db`);
+  const secrets = ['sk-ant-api03-abcdefghijklmnopqrstuv', `ghp_${'a1'.repeat(18)}`, 'AKIAABCDEFGHIJKLMNOP', 'hunter2hunter2', 'dbpassw0rd', 'abcdef1234567890abcdef', 'tiger-lily-9'];
+  prompt(dir, 'claude', 'c', `${secrets.slice(0, 3).join(' ')} DB_PASSWORD="${secrets[3]}" postgres://me:${secrets[4]}@host/db Authorization: Bearer ${secrets[5]} and the password is ${secrets[6]}`);
   reply(dir, 'claude', 'c', `saved ${secrets[0]}`);
   fs.writeFileSync(path.join(dir, '.memag', 'STATE.md'), `# Goal\nuse ${secrets[1]}\n`);
   const text = log(dir) + fire(dir, 'codex', 'x', 'SessionStart', { source: 'startup' });

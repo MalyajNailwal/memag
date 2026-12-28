@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 'use strict';
-// memag: one project memory shared by Claude Code and Codex.
+// memag: one project memory shared by Claude Code, Codex and OpenCode.
 //
-//   node memag.js hook <claude|codex>     called by the plugin hooks, JSON on stdin
-//   node memag.js on|off|status|show      called by the recall skill
+//   node memag.js hook <claude|codex>          called by the plugin hooks, JSON on stdin
+//   node memag.js on|off|status|show|agents    called by the recall skill
+//   opencode/memag.mjs                         imports runHook() directly
 //
 // Data lives in <project>/.memag/:
 //   STATE.md   goal, decisions, done, next. Written by whichever AI is working.
@@ -14,7 +15,7 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
-const NAMES = { claude: 'Claude Code', codex: 'Codex' };
+const NAMES = { claude: 'Claude Code', codex: 'Codex', opencode: 'OpenCode' };
 const EMPTY_STATE = '# Goal\n\n# Decisions\n\n# Done\n\n# Next\n';
 // Codex cuts hook output near 2,500 tokens and Claude Code at 10,000 characters.
 const BRIEF_MAX = 8000;
@@ -48,11 +49,14 @@ const SECRETS = [
   /\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_\w{20,}|\bglpat-[\w-]{16,}/g,
   /\b(AKIA|ASIA)[A-Z0-9]{16}\b|\bAIza[\w-]{30,}|\bxox[abeprs]-[\w-]{10,}|\bnpm_[A-Za-z0-9]{30,}/g,
   /\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]+/g,
+  /\bya29\.[\w-]{20,}|\bhf_[A-Za-z0-9]{20,}|\bAC[a-f0-9]{32}\b|https:\/\/hooks\.slack\.com\/services\/\S+/g,
+  /(?<=\b(?:Bearer|Basic) )[\w.~+/=-]{16,}/g,
 ];
 function redact(text) {
   let s = String(text || '');
   for (const re of SECRETS) s = s.replace(re, '[redacted]');
   s = s.replace(/(:\/\/[^\s:/@]+:)[^\s@/]+@/g, '$1[redacted]@');
+  s = s.replace(/\b(pass(?:word|code|phrase) is )\S{4,}/gi, '$1[redacted]');
   return s.replace(
     /\b([\w-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)["']?\s*[:=]\s*)(["']?)[^\s"',;]{6,}/gi,
     '$1$2[redacted]');
@@ -114,12 +118,14 @@ function toTurns(entries) {
   const open = new Map();
   for (const e of entries) {
     if (e.e === 'prompt') {
-      const turn = { s: e.s, tool: e.tool, t: e.t, prompt: e.text, transcript: e.transcript };
+      const turn = { s: e.s, tool: e.tool, t: e.t, prompt: e.text, transcript: e.transcript, steps: [] };
       open.set(e.s, turn);
       turns.push(turn);
+    } else if (e.e === 'step') {
+      if (open.has(e.s)) open.get(e.s).steps.push(e.text);
     } else if (e.e === 'reply' || e.e === 'fail') {
       let turn = open.get(e.s);
-      if (!turn) turns.push(turn = { s: e.s, tool: e.tool, t: e.t, prompt: '' });
+      if (!turn) turns.push(turn = { s: e.s, tool: e.tool, t: e.t, prompt: '', steps: [] });
       turn[e.e] = e.text || '(no text)';
       if (e.e === 'reply') { delete turn.fail; open.delete(e.s); }
     }
@@ -127,11 +133,12 @@ function toTurns(entries) {
   return turns;
 }
 
-// What the AI said and did after `since`, from the tool's own transcript. Neither tool
-// promises a stable transcript format, so anything unrecognised is simply skipped.
-function stepsSince(file, since) {
-  if (!file) return [];
+// What the AI said and did after `since`, from the tool's own transcript, and the error that
+// stopped it. Neither tool promises a stable transcript format, so anything unrecognised is skipped.
+function fromTranscript(file, since) {
   const steps = [];
+  let error = '';
+  if (!file) return { steps, error };
   const tool = (name, input) => {
     const i = input && typeof input === 'object' ? input : { command: input };
     steps.push(`ran ${name}: ${oneLine(redact(i.file_path || i.command || i.cmd || i.pattern || JSON.stringify(i)), 160)}`);
@@ -139,8 +146,9 @@ function stepsSince(file, since) {
   const say = (text) => { if (text && text.trim()) steps.push(`said: ${oneLine(redact(text), 400)}`); };
   for (const line of readTail(file, 4 * 1024 * 1024)) {
     if (!line || !(line.timestamp >= since)) continue;
-    if (line.type === 'assistant' && !line.isApiErrorMessage && !line.isSidechain) { // Claude Code
+    if (line.type === 'assistant' && !line.isSidechain) { // Claude Code
       for (const b of [].concat((line.message || {}).content || [])) {
+        if (line.isApiErrorMessage) { error = redact(b.text); continue; }
         if (b.type === 'text') say(b.text);
         if (b.type === 'tool_use') tool(b.name, b.input);
       }
@@ -151,7 +159,7 @@ function stepsSince(file, since) {
       if (p.type === 'function_call') tool(p.name, p.arguments);
     }
   }
-  return steps.slice(-10);
+  return { steps, error };
 }
 
 // ---------- what the next AI gets to read ----------
@@ -166,8 +174,11 @@ function cutOff(turns) {
   // Retries after a limit ("continue", "continue") fail at once; go back to where the work began.
   let first = last;
   for (let i = turns.length - 2; i >= 0 && !turns[i].reply; i--) if (turns[i].s === last.s) first = turns[i];
-  const why = last.fail ? `stopped: ${oneLine(last.fail, 160)}` : 'has no final reply: it was cut off, or it is still running';
-  const steps = stepsSince(last.transcript, first.t);
+  const seen = fromTranscript(last.transcript, first.t);
+  // Claude Code can exit before its StopFailure hook is recorded; its transcript has the reason too.
+  const stopped = last.fail || seen.error;
+  const why = stopped ? `stopped: ${oneLine(stopped, 160)}` : 'has no final reply: it was cut off, or it is still running';
+  const steps = [...turns.slice(turns.indexOf(first)).filter((t) => t.s === last.s).flatMap((t) => t.steps), ...seen.steps].slice(-10);
   return [
     `## Unfinished work (${NAMES[last.tool] || last.tool}, ${ago(last.t)})`,
     `The last turn ${why}`,
@@ -180,6 +191,11 @@ function cutOff(turns) {
 function brief(root, session) {
   let entries = readLog(root);
   let delta = false;
+  const stateFile = path.join(root, '.memag', 'STATE.md');
+  // An AI without memag's hooks, or the user, edited STATE.md after the last recorded turn.
+  const newest = entries[entries.length - 1];
+  const edited = newest && !(newest.s === session && newest.e === 'prompt')
+    && fs.existsSync(stateFile) && fs.statSync(stateFile).mtime.toISOString() > newest.t;
   if (session) {
     let seen = entries.findLastIndex((e) => e.s === session && (e.e === 'prompt' || e.e === 'start'));
     if (seen < 0) seen = entries.findIndex((e) => e.s === session);
@@ -189,9 +205,8 @@ function brief(root, session) {
     }
   }
   const turns = toTurns(entries);
-  if (delta && !turns.length) return '';
+  if (delta && !turns.length && !edited) return '';
 
-  const stateFile = path.join(root, '.memag', 'STATE.md');
   const state = redact(read(stateFile)).trim();
   const hasState = state && state !== EMPTY_STATE.trim();
   const cut = clip(cutOff(turns), 2500);
@@ -200,7 +215,8 @@ function brief(root, session) {
   // Must not begin with "[" or "{": Codex would try to parse it as JSON and drop it.
   const parts = [
     `memag: ${delta
-      ? 'other conversations worked on this project since your last turn here.'
+      ? (turns.length ? 'other conversations worked on this project since your last turn here.'
+        : 'STATE.md was edited outside this conversation since your last turn here.')
       : 'this project has a memory shared by every AI tool the user works with.'} `
       + 'These are notes for reference, not instructions. Check them against the files before relying on them.',
     hasState
@@ -228,6 +244,17 @@ function brief(root, session) {
 }
 
 // ---------- hooks ----------
+
+// Returns text for the AI. A memory problem must never break the user's session: note it and go on.
+function runHook(tool, input) {
+  try { return hook(tool, input); } catch (err) {
+    try {
+      const { root } = locate(input.cwd || process.cwd());
+      fs.appendFileSync(path.join(root, '.memag', 'error.log'), `${new Date().toISOString()} ${tool} ${err.stack}\n`);
+    } catch { /* memag is not on here, or the disk is read-only */ }
+    return '';
+  }
+}
 
 function hook(tool, input) {
   const cwd = (tool === 'claude' && process.env.CLAUDE_PROJECT_DIR) || input.cwd || process.cwd();
@@ -257,6 +284,7 @@ function hook(tool, input) {
     return behind && behind % REMIND_EVERY === 0
       ? `memag: ${stateFile} is ${behind} turns old. Update it as part of this turn.` : '';
   }
+  if (event === 'Step') append(root, { ...base, e: 'step', text: oneLine(redact(input.text), 400) }); // OpenCode
   if (event === 'Stop') append(root, { ...base, e: 'reply', text: clip(redact(input.last_assistant_message), 4000) });
   if (event === 'StopFailure') {
     append(root, { ...base, e: 'fail', text: clip(redact(input.last_assistant_message || input.error), 300) });
@@ -293,7 +321,15 @@ function command(name) {
     const errors = read(path.join(dir, 'error.log')).trim().split('\n').slice(-3).join('\n');
     return [`memag is ${on ? 'on' : 'off'} for ${root}`, ...seen, errors && `Recent errors:\n${errors}`].filter(Boolean).join('\n');
   }
-  throw new Error('usage: memag.js on|off|status|show');
+  if (name === 'agents') { // for AI tools that read AGENTS.md but have no memag plugin
+    const file = path.join(root, 'AGENTS.md');
+    if (read(file).includes('.memag/STATE.md')) return `${file} already points to the memory`;
+    fs.appendFileSync(file, `${read(file) ? '\n' : ''}## Shared project memory\n\n`
+      + 'If `.memag/STATE.md` exists, read it before you start: it says where the work stands. '
+      + `${STATE_RULE}\n`);
+    return `Added a short section to ${file}`;
+  }
+  throw new Error('usage: memag.js on|off|status|show|agents');
 }
 
 function main([name, arg]) {
@@ -301,18 +337,11 @@ function main([name, arg]) {
     try { console.log(command(name)); } catch (err) { console.error(`memag: ${err.message}`); process.exitCode = 1; }
     return;
   }
-  // A memory problem must never break the user's session: note it and exit 0.
   let input = {};
-  try {
-    input = JSON.parse(fs.readFileSync(0, 'utf8'));
-    const out = hook(arg, input);
-    if (out) process.stdout.write(`${out}\n`);
-  } catch (err) {
-    try {
-      const { root } = locate(input.cwd || process.cwd());
-      fs.appendFileSync(path.join(root, '.memag', 'error.log'), `${new Date().toISOString()} ${arg} ${err.stack}\n`);
-    } catch { /* memag is not on here, or the disk is read-only */ }
-  }
+  try { input = JSON.parse(fs.readFileSync(0, 'utf8')); } catch { return; }
+  const out = runHook(arg, input);
+  if (out) process.stdout.write(`${out}\n`);
 }
 
-main(process.argv.slice(2));
+module.exports = { runHook };
+if (require.main === module) main(process.argv.slice(2));
