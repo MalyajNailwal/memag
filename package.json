@@ -1,7 +1,7 @@
 {
   "name": "memag",
-  "version": "0.2.0",
-  "description": "Switch between Claude Code, Codex and OpenCode without explaining your project again.",
+  "version": "0.3.0",
+  "description": "Switch between Claude Code, Codex and OpenCode at any time. Each one knows what the others did.",
   "license": "MIT",
   "author": "Malyaj Nailwal",
   "repository": "github:MalyajNailwal/memag",

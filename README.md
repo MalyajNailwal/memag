@@ -3,22 +3,33 @@
 [![test](https://github.com/MalyajNailwal/memag/actions/workflows/test.yml/badge.svg)](https://github.com/MalyajNailwal/memag/actions/workflows/test.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Hit your Claude Code limit? Open Codex or OpenCode in the same folder and keep working.**
+**Switch between Claude Code, Codex and OpenCode whenever you like. Each one knows what the others did.**
 
 memag is a plugin that gives your AI coding tools one shared memory per project, so you never have to explain the same project twice.
 
 ## The problem
 
-You work with Claude Code for hours and hit the usage limit. You open Codex, and it knows nothing: not the goal, not what you decided, not the change that was half done. When the limit resets and you go back, Claude does not know what Codex did either.
+Every AI coding tool starts from zero. You plan a feature in Claude Code, open Codex for a second opinion, and explain the project again. You come back the next day, start a new chat, and explain it again. You hit a usage limit halfway through a change, and the next tool has no idea what was half done.
 
 ## What memag does
 
-- **Saves as you go.** Prompts and replies are recorded every turn, so nothing depends on a summary at the end.
+- **Saves as you go.** Prompts and replies are recorded every turn, so you can switch at any moment without preparing anything.
 - **Handles being cut off mid-task.** The next tool sees what you asked for, the last steps taken, why the work stopped, and which files are uncommitted.
 - **Works in every direction.** Return to a conversation you left open, and your next message brings it up to date with what the other tools did.
+- **Knows when another tool is still working.** Open a second tool while the first is busy, and it is told what is in progress and to leave that work alone.
 - **Keeps the important part short.** The AI maintains one page: the goal, the decisions and their reasons, what is done, and what is next.
 
-This is what Codex reads after Claude Code hits its limit:
+## When it helps
+
+| You... | The next conversation knows |
+|---|---|
+| switch tools because another one suits the task | the goal, the decisions and the recent turns |
+| start a new chat in the same tool, today or next week | the same |
+| go back to a chat you left open | only what changed since you left |
+| run two tools side by side | what the other one is doing, and its results |
+| hit a usage limit, crash, or close the window mid-task | what was asked, the last steps, and why it stopped |
+
+For example, this is part of what Codex reads when Claude Code stopped halfway:
 
 ```
 ## Unfinished work (Claude Code, 4 min ago)
@@ -65,7 +76,7 @@ Run recall **once per project**, in any one of the tools:
 |---|---|---|
 | `/memag:recall` | `$memag:recall` | `/recall` |
 
-After that, every tool loads and saves the memory on its own. When you switch, open the other tool in the same folder and say "continue".
+After that, every tool loads and saves the memory on its own. Open any tool in the same folder and carry on, or ask for something new.
 
 Add one of these words after the command when you need it:
 
@@ -104,7 +115,7 @@ Everything is stored in a `.memag/` folder inside your project:
 
 - You open the other tool yourself. memag carries the context; it does not switch apps.
 - The next tool gets a short brief, not the whole conversation. Older turns stay in the log, where it can look them up.
-- Use one tool at a time. memag does not stop two tools from editing the same file.
+- Two tools can work side by side, but memag only informs them. It does not lock files, so give them separate tasks.
 - Used with Claude Code 2.1, Codex 0.170 and OpenCode 1.18 on macOS. On Linux and Windows only the automated tests have been run.
 
 ## Development

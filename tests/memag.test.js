@@ -28,6 +28,13 @@ function fire(dir, tool, session_id, hook_event_name, extra = {}) {
 }
 const prompt = (dir, tool, s, text, extra) => fire(dir, tool, s, 'UserPromptSubmit', { prompt: text, ...extra });
 const reply = (dir, tool, s, text) => fire(dir, tool, s, 'Stop', { last_assistant_message: text });
+// Make everything recorded so far look `minutes` old.
+function age(dir, minutes, transcript) {
+  const file = path.join(dir, '.memag', 'log.jsonl');
+  const back = (t) => new Date(Date.parse(t) - minutes * 60000).toISOString();
+  fs.writeFileSync(file, log(dir).trim().split('\n').map((l) => JSON.parse(l)).map((e) => `${JSON.stringify({ ...e, t: back(e.t) })}\n`).join(''));
+  if (transcript) { const old = new Date(Date.now() - minutes * 60000); fs.utimesSync(transcript, old, old); }
+}
 const log = (dir) => fs.readFileSync(path.join(dir, '.memag', 'log.jsonl'), 'utf8');
 
 test('does nothing in a project that never ran recall', () => {
@@ -79,10 +86,38 @@ test('Codex is cut off with no event at all, Claude still sees the work', () => 
     { timestamp, type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Button added, wiring CSV.' }] } },
     { timestamp, type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec', input: 'npm test' } },
   ].map((l) => JSON.stringify(l)).join('\n'));
+  age(dir, 10, transcript);
   const seen = fire(dir, 'claude', 'c', 'SessionStart', { source: 'startup' });
   assert.match(seen, /Unfinished work \(Codex/);
+  assert.match(seen, /continue the unfinished work/);
   assert.match(seen, /Button added, wiring CSV\./);
   assert.match(seen, /npm test/);
+});
+
+test('an ordinary switch, with nothing cut off, and a new chat in the same tool', () => {
+  const dir = project();
+  cli(dir, 'on');
+  prompt(dir, 'claude', 'c1', 'Add a dark theme');
+  reply(dir, 'claude', 'c1', 'Dark theme added.');
+  for (const [tool, s] of [['codex', 'x'], ['claude', 'c2']]) {
+    const seen = fire(dir, tool, s, 'SessionStart', { source: 'startup' });
+    assert.ok(seen.includes('Dark theme added.') && seen.includes('If it is something new, just do that'));
+    assert.ok(!/Unfinished work|Work in progress/.test(seen), 'finished work must not look unfinished');
+  }
+});
+
+test('two tools open at once: each hears about the other, and is told not to take over running work', () => {
+  const dir = project();
+  cli(dir, 'on');
+  prompt(dir, 'claude', 'c', 'Rewrite the API');
+  const seen = fire(dir, 'codex', 'x', 'SessionStart', { source: 'startup' });
+  assert.match(seen, /Work in progress \(Claude Code[\s\S]*Rewrite the API[\s\S]*do not repeat its task/);
+  assert.ok(!seen.includes('continue the unfinished work'));
+  prompt(dir, 'codex', 'x', 'Write the docs');
+  reply(dir, 'claude', 'c', 'API rewritten.');
+  reply(dir, 'codex', 'x', 'Docs written.');
+  assert.match(prompt(dir, 'codex', 'x', 'next'), /API rewritten\./);
+  assert.match(prompt(dir, 'claude', 'c', 'next'), /Docs written\./);
 });
 
 test('Claude exits before its limit hook is recorded: the reason comes from the transcript', () => {

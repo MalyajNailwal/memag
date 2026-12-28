@@ -20,6 +20,7 @@ const EMPTY_STATE = '# Goal\n\n# Decisions\n\n# Done\n\n# Next\n';
 // Codex cuts hook output near 2,500 tokens and Claude Code at 10,000 characters.
 const BRIEF_MAX = 8000;
 const REMIND_EVERY = 5;
+const BUSY_MS = 2 * 60 * 1000; // a turn that did something this recently may still be running
 
 // ---------- small helpers ----------
 
@@ -122,7 +123,8 @@ function toTurns(entries) {
       open.set(e.s, turn);
       turns.push(turn);
     } else if (e.e === 'step') {
-      if (open.has(e.s)) open.get(e.s).steps.push(e.text);
+      const turn = open.get(e.s);
+      if (turn) { turn.steps.push(e.text); turn.active = e.t; }
     } else if (e.e === 'reply' || e.e === 'fail') {
       let turn = open.get(e.s);
       if (!turn) turns.push(turn = { s: e.s, tool: e.tool, t: e.t, prompt: '', steps: [] });
@@ -166,25 +168,32 @@ function fromTranscript(file, since) {
 
 const STATE_RULE = 'Keep .memag/STATE.md current without being asked: after a decision or a finished step, edit it in place '
   + '(Goal, Decisions with the reason, Done, Next; under 60 lines; never a secret). '
-  + 'If a usage limit stops you, it is what the next AI starts from.';
+  + 'The next conversation, in any tool, starts from it.';
 
-function cutOff(turns) {
+// The latest turn, if it has no final reply: still running in another window, or stopped halfway.
+function openTurn(turns) {
   const last = turns[turns.length - 1];
-  if (!last || last.reply) return '';
+  if (!last || last.reply) return null;
   // Retries after a limit ("continue", "continue") fail at once; go back to where the work began.
   let first = last;
   for (let i = turns.length - 2; i >= 0 && !turns[i].reply; i--) if (turns[i].s === last.s) first = turns[i];
   const seen = fromTranscript(last.transcript, first.t);
+  let active = Date.parse(last.active || last.t);
+  try { active = Math.max(active, fs.statSync(last.transcript).mtimeMs); } catch { /* no transcript */ }
   // Claude Code can exit before its StopFailure hook is recorded; its transcript has the reason too.
   const stopped = last.fail || seen.error;
-  const why = stopped ? `stopped: ${oneLine(stopped, 160)}` : 'has no final reply: it was cut off, or it is still running';
+  const busy = !stopped && Date.now() - active < BUSY_MS;
+  let why = 'has no final reply: it was stopped before it finished.';
+  if (stopped) why = `stopped: ${oneLine(stopped, 160)}`;
+  if (busy) why = 'was active moments ago: it is still running, or was closed just now.';
   const steps = [...turns.slice(turns.indexOf(first)).filter((t) => t.s === last.s).flatMap((t) => t.steps), ...seen.steps].slice(-10);
-  return [
-    `## Unfinished work (${NAMES[last.tool] || last.tool}, ${ago(last.t)})`,
+  const text = [
+    `## ${busy ? 'Work in progress' : 'Unfinished work'} (${NAMES[last.tool] || last.tool}, ${ago(last.t)})`,
     `The last turn ${why}`,
     `The user had asked: ${clip(first.prompt, 700)}`,
     steps.length ? `Its last steps:\n${steps.map((s) => `- ${s}`).join('\n')}` : '',
   ].filter(Boolean).join('\n');
+  return { text: clip(text, 2500), busy };
 }
 
 // Full brief for a new conversation; with `session`, only what others did since it last looked.
@@ -209,7 +218,7 @@ function brief(root, session) {
 
   const state = redact(read(stateFile)).trim();
   const hasState = state && state !== EMPTY_STATE.trim();
-  const cut = clip(cutOff(turns), 2500);
+  const open = openTurn(turns);
   const dirty = git(root, 'status', '--short', '--untracked-files=normal').split('\n').filter(Boolean);
 
   // Must not begin with "[" or "{": Codex would try to parse it as JSON and drop it.
@@ -223,18 +232,20 @@ function brief(root, session) {
       ? `## State (${stateFile}, updated ${ago(fs.statSync(stateFile).mtime.toISOString())})\n${clip(state, 3000)}`
       : `## State\n${stateFile} is still empty.`,
     '', // recent turns go here, in whatever room is left
-    cut,
+    open && open.text,
     dirty.length ? `## Uncommitted files\n${dirty.slice(0, 15).join('\n')}${dirty.length > 15 ? `\n(${dirty.length - 15} more)` : ''}` : '',
-    `## Now\n${cut ? 'If the user wants to go on, continue the unfinished work; do not start it again. ' : ''}`
-      + `${turns.length ? 'Begin your next reply with one short line saying what you are picking up and from which tool. ' : ''}`
+    `## Now\nDo what the user asks next. If it is something new, just do that. ${turns.length
+      ? 'If it carries on from the work above, begin with one short line saying what you are picking up and from which tool. ' : ''}`
+      + `${open && open.busy ? 'Another tool may be working right now: do not repeat its task or edit the files it is changing unless the user says it has stopped. ' : ''}`
+      + `${open && !open.busy ? 'If the user wants to go on, continue the unfinished work from where it stopped; do not start it again. ' : ''}`
       + `${STATE_RULE} Older turns: ${path.join(root, '.memag', 'log.jsonl')}`,
   ];
 
   let room = BRIEF_MAX - parts.join('\n\n').length - 40;
   const lines = [];
-  for (const turn of (cut ? turns.slice(0, -1) : turns).reverse()) {
+  for (const turn of (open ? turns.slice(0, -1) : turns).reverse()) {
     const line = `- ${NAMES[turn.tool] || turn.tool}, ${ago(turn.t)}. User: ${oneLine(turn.prompt, 300) || '(not recorded)'}\n`
-      + `  Reply: ${oneLine(turn.reply, 500) || '(none, cut off)'}`;
+      + `  Reply: ${oneLine(turn.reply, 500) || '(no final reply)'}`;
     if (line.length + 1 > room) break;
     room -= line.length + 1;
     lines.unshift(line);

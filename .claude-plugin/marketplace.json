@@ -1,6 +1,6 @@
 {
   "name": "memag",
-  "description": "Switch between Claude Code, Codex and OpenCode without explaining your project again.",
+  "description": "Switch between Claude Code, Codex and OpenCode at any time. Each one knows what the others did.",
   "owner": { "name": "Malyaj Nailwal", "url": "https://github.com/MalyajNailwal" },
   "plugins": [
     {
